@@ -1,0 +1,8 @@
+{
+  "projects": {
+    "default": "task-manager-gargalo",
+    "prod": "task-manager-gargalo"
+  },
+  "targets": {},
+  "etags": {}
+}

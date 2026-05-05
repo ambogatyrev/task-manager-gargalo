@@ -1,0 +1,117 @@
+rules_version = '2';
+
+// Roles: owner | admin | developer | tester
+// User status: pending | active
+// All writes that mutate domain entities must go through Cloud Functions OR
+// be tightly scoped here. We allow direct Firestore SDK writes for ergonomics
+// but constrain shape and authority.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function role() {
+      return request.auth.token.role;
+    }
+
+    function isActive() {
+      return request.auth.token.status == 'active';
+    }
+
+    function isAdmin()     { return isSignedIn() && role() == 'admin'    && isActive(); }
+    function isOwner()     { return isSignedIn() && role() == 'owner'    && isActive(); }
+    function isDeveloper() { return isSignedIn() && role() == 'developer'&& isActive(); }
+    function isTester()    { return isSignedIn() && role() == 'tester'   && isActive(); }
+    function isAnyActive() { return isSignedIn() && isActive(); }
+
+    function canCreateTask() {
+      return isAdmin() || isOwner() || isTester() || isDeveloper();
+    }
+
+    // ---- users ----
+    match /users/{uid} {
+      // All active users can read the directory (needed to render assignee names).
+      allow read: if isSignedIn() && (request.auth.uid == uid || isAnyActive());
+      // Only admin can write user docs (role/status). New user docs are created
+      // by the onUserCreate Cloud Function with role='developer' and status='pending'.
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---- sprints ----
+    match /sprints/{sprintId} {
+      allow read: if isAnyActive();
+      allow create: if isAdmin() || isOwner();
+      allow update: if isAdmin() || isOwner();
+      allow delete: if isAdmin();
+    }
+
+    // ---- tasks ----
+    match /tasks/{taskId} {
+      allow read: if isAnyActive();
+
+      allow create: if canCreateTask()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.status in ['waiting','in_progress','in_review','done']
+        && request.resource.data.priority in ['high','medium','low']
+        && request.resource.data.source in ['manual','github','internal']
+        && request.resource.data.createdBy == request.auth.uid;
+
+      // Updates: admin/owner can do anything; developer can update tasks
+      // assigned to them; tester can update too. Status must remain valid.
+      allow update: if isAnyActive()
+        && request.resource.data.status in ['waiting','in_progress','in_review','done']
+        && request.resource.data.priority in ['high','medium','low']
+        && (
+          isAdmin() || isOwner() || isTester()
+          || (isDeveloper() && resource.data.assignee == request.auth.uid)
+        );
+
+      allow delete: if isAdmin() || isOwner();
+    }
+
+    // ---- timeEntries ----
+    // Each entry belongs to one user. The user owns their entries; admin/owner can read all.
+    match /timeEntries/{entryId} {
+      allow read: if isAnyActive() && (
+        resource.data.userId == request.auth.uid || isAdmin() || isOwner()
+      );
+
+      allow create: if isAnyActive()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.taskId is string
+        && request.resource.data.status in ['running','paused','stopped'];
+
+      allow update: if isAnyActive()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid;
+
+      allow delete: if isAdmin();
+    }
+
+    // ---- auditLogs ----
+    // Read for admin/owner; writes only via Cloud Functions (admin SDK bypasses rules).
+    match /auditLogs/{logId} {
+      allow read: if isAdmin() || isOwner();
+      // Allow signed-in active users to append audit entries about their own actions.
+      allow create: if isAnyActive()
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.entityType is string
+        && request.resource.data.action is string;
+      allow update, delete: if false;
+    }
+
+    // ---- webhookEvents ----  (kept for future GitHub integration)
+    match /webhookEvents/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false; // server-only
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
